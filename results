@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Make Main IV Results table from iv_section_data.csv
+
+- Auto-detects s_t, y_t, Z (or use CLI overrides)
+- Levels: y_t ~ s_t | Z
+- Kink:   y_t ~ s_neg + s_pos | Z  (same Z for both endogenous parts)
+- 4 specs: Baseline; Excl. quarter-ends; |s_t|<=25 bps; 3-day aggregated Z_{t:t+2}
+- Outputs CSV + LaTeX with coef/SE, KP rk F, AR/CLR CIs (if supported)
+
+Usage
+-----
+python make_iv_table.py --in_csv iv_section_data.csv \
+  --out_prefix iv_main_results --include-constant --verbose \
+  --z-cols z_surprise_total,z_surprise_short,z_cmb_size,z_any_cmb \
+  --spread-col st --yt-col yt
+
+Deps: pip install pandas numpy linearmodels tabulate
+"""
+
+from __future__ import annotations
+import argparse, sys, math
+import numpy as np
+import pandas as pd
+
+# Optional SciPy only for speed; we will not rely on pivoting=True
+try:
+    import scipy.linalg as scila
+    HAVE_SCIPY = True
+except Exception:
+    HAVE_SCIPY = False
+
+try:
+    from linearmodels.iv import IV2SLS
+    HAVE_LM = True
+except Exception:
+    HAVE_LM = False
+
+
+# ----------------------- small helpers -----------------------
+def _to_dt(s: pd.Series) -> pd.Series:
+    return pd.to_datetime(s, errors="coerce").dt.tz_localize(None)
+
+def _guess_spread_pp(spread: pd.Series) -> pd.Series:
+    """Standardize spread to percentage-point (p.p.) units from bps if needed."""
+    s = pd.to_numeric(spread, errors="coerce").astype(float)
+    med = np.nanmedian(np.abs(s))
+    if not np.isnan(med) and med > 2.0:  # likely bps
+        return s / 100.0
+    return s
+
+def _make_kink_parts(s: pd.Series) -> tuple[pd.Series, pd.Series]:
+    s = pd.to_numeric(s, errors="coerce").astype(float)
+    return np.minimum(s, 0.0), np.maximum(s, 0.0)
+
+def _detect_instruments(df: pd.DataFrame) -> list[str]:
+    cands = []
+    for c in df.columns:
+        lc = c.lower()
+        if any(lc.startswith(p) for p in ("z_", "fs_", "instrument_", "issuance_", "shock_")):
+            cands.append(c)
+    return cands
+
+def _z_agg_3day(df: pd.DataFrame, zcols: list[str]) -> pd.DataFrame:
+    Z = df[zcols].apply(pd.to_numeric, errors="coerce")
+    Z = Z.add(Z.shift(-1), fill_value=0.0).add(Z.shift(-2), fill_value=0.0)
+    return Z
+
+def _is_quarter_end(dts: pd.Series) -> pd.Series:
+    dt = _to_dt(dts)
+    return dt.dt.is_quarter_end.fillna(False)
+
+def _finite_mask(y: pd.Series, s: pd.Series, Z: pd.DataFrame) -> np.ndarray:
+    return (np.isfinite(y.values) & np.isfinite(s.values) & np.all(np.isfinite(Z.values), axis=1))
+
+def _format_ci(ci) -> str:
+    if ci is None:
+        return "—"
+    try:
+        lo, hi = ci
+        if any([x is None or (isinstance(x, float) and (math.isnan(x) or math.isinf(x))) for x in (lo, hi)]):
+            return "—"
+        return f"[{lo:.3f}, {hi:.3f}]"
+    except Exception:
+        return "—"
+
+
+# ------------------- rank / collinearity tools -------------------
+def _drop_near_duplicates(Z: pd.DataFrame, tol_const: float = 1e-6, tol_corr: float = 0.999) -> pd.DataFrame:
+    """Drop near-constants, exact duplicates, and near-perfectly correlated columns."""
+    Z0 = Z.apply(pd.to_numeric, errors="coerce").copy()
+    # drop near constants
+    stds = Z0.std(axis=0).astype(float)
+    Z1 = Z0.loc[:, stds > tol_const]
+
+    # drop exact dup columns
+    Z1 = Z1.loc[:, ~Z1.T.duplicated()].copy()
+    if Z1.shape[1] <= 1:
+        return Z1
+
+    # drop near perfect correlations (±)
+    C = Z1.corr().abs()
+    keep = []
+    drop = set()
+    cols = list(Z1.columns)
+    for i, ci in enumerate(cols):
+        if ci in drop:
+            continue
+        keep.append(ci)
+        for j in range(i + 1, len(cols)):
+            cj = cols[j]
+            if cj in drop:
+                continue
+            if C.loc[ci, cj] >= tol_corr:
+                drop.add(cj)
+    return Z1[keep].copy()
+
+def _greedy_gs_columns(Zdf: pd.DataFrame, tol_rank: float = 1e-10, verbose: bool = False) -> list[str]:
+    """Deterministic greedy Gram–Schmidt with variance ordering."""
+    order = list(Zdf.var(axis=0).sort_values(ascending=False).index)
+    cols_keep = []
+    G = None
+    for c in order:
+        z = Zdf[c].to_numpy()
+        if G is None:
+            nz = np.linalg.norm(z)
+            if nz > tol_rank:
+                cols_keep.append(c)
+                G = (z / nz)[:, None]
+            continue
+        proj = G @ (G.T @ z)
+        r = z - proj
+        nr = np.linalg.norm(r)
+        if nr > tol_rank:
+            cols_keep.append(c)
+            G = np.column_stack([G, r / nr])
+        elif verbose:
+            base = np.linalg.norm(z) + 1e-15
+            print(f"[drop collinear Z] {c} (relative residual {nr/base:.2e})")
+    if not cols_keep:
+        raise RuntimeError("No independent instruments after greedy selection; relax tolerances.")
+    return cols_keep
+
+def _select_independent_columns(Zdf: pd.DataFrame, tol_rank: float, verbose: bool) -> list[str]:
+    """Try SciPy QR (without pivot keyword); always safe-fallback to greedy GS."""
+    # Safe SciPy branch (no pivot kwarg used to avoid TypeError on older versions)
+    if HAVE_SCIPY:
+        try:
+            # economy QR, no pivoting; determine numeric rank and then keep top-variance columns with GS
+            Q, R = scila.qr(Zdf.to_numpy(), mode="economic")
+            # If R is full rank, keep all; else fall back to GS for actual column choice
+            diagR = np.abs(np.diag(R))
+            rank = int((diagR > tol_rank * max(1.0, diagR[0] if diagR.size else 1.0)).sum())
+            if rank == Zdf.shape[1]:
+                return list(Zdf.columns)
+            # fall through to GS for actual independent subset
+        except TypeError:
+            # Very old SciPy: QR signature mismatch -> go GS
+            pass
+        except Exception:
+            pass
+    # Greedy GS selection (deterministic)
+    return _greedy_gs_columns(Zdf, tol_rank, verbose)
+
+def _prepare_instruments(Z: pd.DataFrame,
+                         X: pd.DataFrame | None,
+                         tol_const: float = 1e-6,
+                         tol_rank: float = 1e-10,
+                         verbose: bool = False) -> pd.DataFrame:
+    """
+    Return a column-pruned copy of Z such that columns are linearly independent
+    and not in the span of X. Also drops near-duplicates and near-perfectly correlated cols.
+    """
+    # (1) Coerce numeric + drop near constants / duplicates / near-perfect corr
+    Z1 = _drop_near_duplicates(Z, tol_const=tol_const, tol_corr=0.999)
+    if Z1.shape[1] == 0:
+        raise RuntimeError("No instruments after dropping constants/duplicates.")
+    if X is None or (hasattr(X, "empty") and X.empty):
+        cols = _select_independent_columns(Z1, tol_rank, verbose)
+        return Z1[cols].copy()
+
+    # (2) Residualize Z against X (remove columns fully explained by X)
+    Xm = X.apply(pd.to_numeric, errors="coerce").to_numpy()
+    keep_cols, Zres_cols = [], []
+    for c in Z1.columns:
+        z = Z1[c].to_numpy()
+        beta, *_ = np.linalg.lstsq(Xm, z, rcond=None)
+        res = z - Xm.dot(beta)
+        if np.linalg.norm(res) > tol_rank:
+            keep_cols.append(c)
+            Zres_cols.append(res)
+        elif verbose:
+            print(f"[drop Z in span(X)] {c}")
+    if not keep_cols:
+        raise RuntimeError("All candidate instruments are in span(X).")
+    Zres_df = pd.DataFrame(np.column_stack(Zres_cols), index=Z1.index, columns=keep_cols)
+
+    # (3) Select independent subset within residualized Z
+    cols = _select_independent_columns(Zres_df, tol_rank, verbose)
+    return Z1[cols].copy()
+
+def _ensure_full_rank_wrt_exog(Z: pd.DataFrame, X: pd.DataFrame | None,
+                               tol: float = 1e-12, verbose: bool = False) -> pd.DataFrame:
+    """
+    Guarantee that [X|Z] has full column rank by dropping as few Z columns as needed.
+    Deterministic order: drop the lowest-variance instrument among the most collinear set.
+    """
+    Zc = Z.copy()
+    if X is None or (hasattr(X, "empty") and X.empty):
+        Xarr = np.empty((Zc.shape[0], 0))
+    else:
+        Xarr = X.apply(pd.to_numeric, errors="coerce").to_numpy()
+
+    def full_rank(A: np.ndarray) -> bool:
+        # robust rank check via SVD
+        if A.size == 0:
+            return True
+        s = np.linalg.svd(A, compute_uv=False)
+        r = (s > (tol * s.max() if s.size else tol)).sum()
+        return r == A.shape[1]
+
+    while True:
+        A = np.column_stack([Xarr, Zc.to_numpy()]) if Zc.shape[1] else Xarr
+        if full_rank(A):
+            return Zc
+        # drop the lowest-variance Z column and retry
+        variances = Zc.var(axis=0).astype(float)
+        drop_col = variances.idxmin()
+        if verbose:
+            print(f"[rank-fix] dropping instrument '{drop_col}' to restore full rank of [X|Z].")
+        Zc = Zc.drop(columns=[drop_col])
+        if Zc.shape[1] == 0:
+            raise RuntimeError("No instruments left after enforcing [X|Z] full rank.")
+
+
+# ------------------------ IV runners ------------------------
+def _fit_iv_levels(y, s, X, Z):
+    res = IV2SLS(dependent=y, exog=X if (X is not None and not X.empty) else None,
+                 endog=pd.DataFrame({'s': s}),
+                 instruments=Z).fit(cov_type="robust")
+    row = {
+        "model": "Levels",
+        "N": int(res.nobs),
+        "beta": float(res.params.loc['s']),
+        "se": float(res.std_errors.loc['s']),
+        "pval": float(res.pvalues.loc['s']),
+        "KP_rk_F": np.nan, "AR_CI": "—", "CLR_CI": "—",
+    }
+    try:
+        row["KP_rk_F"] = float(np.squeeze(np.array(res.weak_instrument_test().stat)))
+    except Exception:
+        pass
+    for mth in ("ar", "clr"):
+        try:
+            ci = res.conf_int(method=mth).loc['s'].tolist()
+            row[f"{mth.upper()}_CI"] = _format_ci(ci)
+        except Exception:
+            pass
+    return row
+
+def _fit_iv_kink(y, s, X, Z):
+    s_neg, s_pos = _make_kink_parts(s)
+    endog = pd.concat({"s_neg": s_neg, "s_pos": s_pos}, axis=1)
+    res = IV2SLS(dependent=y, exog=X if (X is not None and not X.empty) else None,
+                 endog=endog, instruments=Z).fit(cov_type="robust")
+    rows = []
+    for nm in ["s_neg", "s_pos"]:
+        row = {
+            "model": f"Kink:{nm}",
+            "N": int(res.nobs),
+            "beta": float(res.params.loc[nm]),
+            "se": float(res.std_errors.loc[nm]),
+            "pval": float(res.pvalues.loc[nm]),
+            "KP_rk_F": np.nan, "AR_CI": "—", "CLR_CI": "—",
+        }
+        try:
+            row["KP_rk_F"] = float(np.squeeze(np.array(res.weak_instrument_test().stat)))
+        except Exception:
+            pass
+        for mth in ("ar", "clr"):
+            try:
+                ci = res.conf_int(method=mth).loc[nm].tolist()
+                row[f"{mth.upper()}_CI"] = _format_ci(ci)
+            except Exception:
+                pass
+        rows.append(row)
+    return rows
+
+
+# --------------------------- main ---------------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--in_csv", required=True)
+    ap.add_argument("--out_prefix", default="iv_main_results")
+    ap.add_argument("--z-cols", default="")
+    ap.add_argument("--spread-col", default="")
+    ap.add_argument("--yt-col", default="")
+    ap.add_argument("--rrp-takeup-col", default="")
+    ap.add_argument("--date-col", default="date")
+    ap.add_argument("--window_bps", type=float, default=25.0)
+    ap.add_argument("--include-constant", action="store_true")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+
+    if not HAVE_LM:
+        raise RuntimeError("linearmodels is required. Install: pip install linearmodels")
+
+    # Load + order
+    df = pd.read_csv(args.in_csv)
+    if args.date_col in df:
+        df["_dt_"] = _to_dt(df[args.date_col])
+        df = df.sort_values("_dt_").reset_index(drop=True)
+    else:
+        df["_dt_"] = pd.NaT
+
+    # y_t
+    if args.yt_col and args.yt_col in df.columns:
+        y = pd.to_numeric(df[args.yt_col], errors="coerce").astype(float)
+    else:
+        rrp_col = args.rrp_takeup_col if args.rrp_takeup_col else None
+        if rrp_col is None:
+            for cand in ["rrp_takeup", "on_rrp_takeup", "takeup"]:
+                if cand in df.columns:
+                    rrp_col = cand; break
+        if rrp_col is None:
+            raise KeyError("No dependent variable. Provide --yt-col or --rrp-takeup-col.")
+        y = np.log1p(pd.to_numeric(df[rrp_col], errors="coerce").astype(float))
+
+    # s_t (p.p.)
+    if args.spread_col:
+        s = pd.to_numeric(df[args.spread_col], errors="coerce").astype(float)
+    else:
+        if "st" in df.columns:
+            s = pd.to_numeric(df["st"], errors="coerce").astype(float)
+        elif all(c in df.columns for c in ["dtb4wk", "rrp_award"]):
+            s = pd.to_numeric(df["dtb4wk"], errors="coerce") - pd.to_numeric(df["rrp_award"], errors="coerce")
+        else:
+            raise KeyError("Missing spread. Provide --spread-col, or 'st', or both 'dtb4wk' and 'rrp_award'.")
+    s = _guess_spread_pp(s)
+
+    # exog
+    X = pd.DataFrame(index=df.index)
+    if args.include_constant:
+        X["const"] = 1.0
+
+    # instruments
+    if args.z_cols:
+        z_cols = [z.strip() for z in args.z_cols.split(",") if z.strip()]
+    else:
+        z_cols = _detect_instruments(df)
+    if not z_cols:
+        raise KeyError("No instrument columns detected. Pass them via --z-cols.")
+    z_cols = list(dict.fromkeys(z_cols))  # preserve order, unique
+
+    Z_base_raw = df[z_cols].apply(pd.to_numeric, errors="coerce")
+    Z_base = _drop_near_duplicates(Z_base_raw, tol_const=1e-6, tol_corr=0.999)
+    Z_agg_raw = _z_agg_3day(df, z_cols)
+    Z_agg = _drop_near_duplicates(Z_agg_raw, tol_const=1e-6, tol_corr=0.999)
+    Z_agg.columns = [f"{c}_tto2" for c in Z_agg.columns]
+
+    # masks
+    win_pp = args.window_bps / 100.0
+    mask_all_base = _finite_mask(y, s, Z_base)
+    mask_qe_base  = mask_all_base & (~_is_quarter_end(df["_dt_"]))
+    mask_win_base = mask_all_base & (np.abs(s.values) <= win_pp)
+    mask_all_agg  = _finite_mask(y, s, Z_agg)  # all finite after aggregation
+
+    SPECS = [
+        ("(1) Baseline pooled FS",                mask_all_base, Z_base),
+        ("(2) Excluding quarter-ends",            mask_qe_base,  Z_base),
+        (f"(3) |s_t| <= {args.window_bps:.0f} bps", mask_win_base, Z_base),
+        ("(4) 3-day aggregated FS (Z_{t:t+2})",   mask_all_agg,  Z_agg),
+    ]
+
+    rows = []
+    for label, msk, Zwhole in SPECS:
+        idx = np.where(msk)[0]
+        if idx.size == 0:
+            if args.verbose:
+                print(f"[skip] {label}: 0 usable rows.")
+            continue
+
+        y_i = y.iloc[idx]
+        s_i = s.iloc[idx]
+        X_i = X.iloc[idx] if not X.empty else None
+        Z_i_raw = Zwhole.iloc[idx]
+
+        # 1) Prepare rank-safe Z wrt X on this sample
+        try:
+            Z_i = _prepare_instruments(Z_i_raw, X_i, tol_const=1e-6, tol_rank=1e-10, verbose=args.verbose)
+        except Exception as e:
+            if args.verbose:
+                print(f"[skip] {label}: instrument preparation failed: {e}")
+            continue
+
+        # 2) Ensure [X|Z] full column rank on kept sample
+        try:
+            Z_i = _ensure_full_rank_wrt_exog(Z_i, X_i, tol=1e-12, verbose=args.verbose)
+        except Exception as e:
+            if args.verbose:
+                print(f"[skip] {label}: cannot enforce full rank of [X|Z]: {e}")
+            continue
+
+        # 3) Identification count check for kink (2 endog) and levels (1 endog)
+        pZ = Z_i.shape[1]
+        pX = 0 if (X_i is None or X_i.empty) else X_i.shape[1]
+        if pZ < 1:
+            if args.verbose:
+                print(f"[skip] {label}: no instruments left after pruning.")
+            continue
+
+        if args.verbose:
+            print(f"[{label}] kept instruments: {list(Z_i.columns)}; N={len(idx)}, pZ={pZ}, pX={pX}")
+
+        # Levels
+        try:
+            lvl = _fit_iv_levels(y=y_i, s=s_i, X=X_i, Z=Z_i); lvl["spec"] = label
+            rows.append(lvl)
+        except Exception as e:
+            if args.verbose:
+                print(f"[warn] {label} Levels failed: {e}")
+
+        # Kink (needs at least 2 distinct instruments ideally; but just require >=1 and let IV2SLS/weak-IV tests speak)
+        if pZ >= 1:
+            try:
+                rows += [{**r, "spec": label} for r in _fit_iv_kink(y=y_i, s=s_i, X=X_i, Z=Z_i)]
+            except Exception as e:
+                if args.verbose:
+                    print(f"[warn] {label} Kink failed: {e}")
+
+    if not rows:
+        raise RuntimeError("All specifications dropped. Check column names/instruments/filters.")
+
+    out = pd.DataFrame(rows)
+    out["beta_se"]     = out.apply(lambda r: f"{r['beta']:.3f}\n({r['se']:.3f})", axis=1)
+    out["KP_rk_F_fmt"] = out["KP_rk_F"].apply(lambda x: f"{x:.3f}" if (isinstance(x, (float,int)) and np.isfinite(x)) else "—")
+
+    keep_cols = ["spec","model","N","beta_se","KP_rk_F_fmt","AR_CI","CLR_CI","pval"]
+    out_final = out[keep_cols].rename(columns={
+        "spec":"Specification","model":"Parameter","N":"N",
+        "beta_se":"2SLS coef (robust SE)","KP_rk_F_fmt":"KP rk F",
+        "AR_CI":"AR 95% CI","CLR_CI":"CLR 95% CI","pval":"p-value"
+    })
+
+    csv_path   = f"{args.out_prefix}.csv"
+    latex_path = f"{args.out_prefix}.tex"
+    out_final.to_csv(csv_path, index=False)
+    with open(latex_path, "w", encoding="utf-8") as fh:
+        fh.write(out_final.to_latex(index=False, escape=False,
+                                    column_format="l l r l l l l r",
+                                    longtable=False,
+                                    caption="Main IV results: levels and kink specifications",
+                                    label="tab:secondstage"))
+    print(f"[OK] Wrote: {csv_path}")
+    print(f"[OK] Wrote: {latex_path}")
+    try:
+        from tabulate import tabulate
+        print(tabulate(out_final, headers="keys", tablefmt="github", showindex=False))
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        sys.stderr.write(f"ERROR: {e}\n")
+        sys.exit(1)
