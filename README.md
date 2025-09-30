@@ -1,0 +1,1 @@
+python main3.py --in_csv iv_section_data.csv --out_prefix iv_main_results --include-constant --z-cols z_surprise_total,z_surprise_short,z_cmb_size,z_any_cmb --spread-col st --yt-col yt --verbose                                                    
